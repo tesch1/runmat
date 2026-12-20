@@ -1072,7 +1072,10 @@ pub async fn create_matrix_from_values(
 pub(super) fn validate_matrix_row_widths(rows: &[Value]) -> BuiltinResult<()> {
     let mut expected_columns = None;
     for row in rows {
-        if matches!(row, Value::Tensor(value) if value.rows() == 0 && value.cols() == 0) {
+        // MATLAB omits empty operands (any empty size) when a nonempty partner remains.
+        if matches!(row, Value::Tensor(value) if value.shape().iter().product::<usize>() == 0)
+            || matches!(row, Value::LogicalArray(value) if value.shape.iter().product::<usize>() == 0)
+        {
             continue;
         }
         let Some(columns) = numeric_matrix_columns(row) else {

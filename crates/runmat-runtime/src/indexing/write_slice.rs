@@ -716,3 +716,56 @@ pub(crate) async fn download_integer_tensor_in_context(
 
 #[cfg(test)]
 mod tests;
+
+/// Sparse right-hand sides assign through their dense form; a complex
+/// right-hand side promotes a real double sparse target to complex storage.
+pub fn densify_sparse_rhs(rhs: Value) -> Result<Value, RuntimeError> {
+    Ok(match rhs {
+        Value::SparseTensor(sparse) => if sparse.is_complex() {
+            sparse.to_dense_complex().map(Value::ComplexTensor)
+        } else if sparse.is_logical() {
+            sparse.to_dense_logical().map(Value::LogicalArray)
+        } else {
+            sparse.to_dense().map(Value::Tensor)
+        }
+        .map_err(|error| mex("InvalidSliceAssignmentRhs", error))?,
+        other => other,
+    })
+}
+
+pub fn prepare_sparse_assignment(
+    source: SparseTensor,
+    rhs: Value,
+) -> Result<(SparseTensor, Value), RuntimeError> {
+    let rhs = match rhs {
+        Value::SparseTensor(sparse) => if sparse.is_complex() {
+            sparse.to_dense_complex().map(Value::ComplexTensor)
+        } else if sparse.is_logical() {
+            sparse.to_dense_logical().map(Value::LogicalArray)
+        } else {
+            sparse.to_dense().map(Value::Tensor)
+        }
+        .map_err(|error| mex("InvalidSliceAssignmentRhs", error))?,
+        other => other,
+    };
+    let rhs_complex = match &rhs {
+        Value::Complex(_, im) => *im != 0.0,
+        Value::ComplexTensor(_) => true,
+        _ => false,
+    };
+    if !rhs_complex || source.is_complex() {
+        return Ok((source, rhs));
+    }
+    let Some(values) = source.as_f64_slice() else {
+        return Ok((source, rhs));
+    };
+    let promoted = SparseTensor::new_complex(
+        source.rows,
+        source.cols,
+        source.col_ptrs.clone(),
+        source.row_indices.clone(),
+        values.iter().map(|&value| (value, 0.0)).collect(),
+    )
+    .map_err(|error| mex("InvalidSliceAssignmentRhs", error))?;
+    Ok((promoted, rhs))
+}

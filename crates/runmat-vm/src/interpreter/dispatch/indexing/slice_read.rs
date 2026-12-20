@@ -182,15 +182,17 @@ pub(super) async fn dispatch(
                     )?;
                 }
                 Value::ComplexTensor(ct) => stack.try_push(
-                    idx_read_slice::read_complex_slice_in_context(
-                        Some(runtime),
-                        &ct,
-                        *dims,
-                        *colon_mask,
-                        *end_mask,
-                        numeric,
-                    )
-                    .await?,
+                    runmat_runtime::indexing::value::narrow_zero_imaginary(
+                        idx_read_slice::read_complex_slice_in_context(
+                            Some(runtime),
+                            &ct,
+                            *dims,
+                            *colon_mask,
+                            *end_mask,
+                            numeric,
+                        )
+                        .await?,
+                    )?,
                 )?,
                 Value::SparseTensor(st) => stack.try_push(
                     idx_read_slice::read_sparse_slice_in_context(

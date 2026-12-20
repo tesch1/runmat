@@ -24,6 +24,11 @@ pub(super) async fn dispatch(
             let rhs = stack
                 .pop()
                 .expect("validated assignment window contains RHS");
+            let rhs = if stack.last().is_some_and(|base| matches!(base, Value::SparseTensor(_) | Value::Cell(_) | Value::Object(_) | Value::ObjectArray(_) | Value::HandleObject(_) | Value::Struct(_) | Value::StructArray(_))) {
+                rhs
+            } else {
+                idx_write_slice::densify_sparse_rhs(rhs)?
+            };
             let rhs_dimensions = runmat_runtime::indexing::value::shape_borrowed(&rhs);
             let plan_mode = if delete {
                 IndexedStorePlanMode::Bounded
@@ -43,6 +48,21 @@ pub(super) async fn dispatch(
                 "stack underflow",
             ))?;
             let base = match base {
+                Value::Tensor(empty)
+                    if !delete && empty.shape().iter().product::<usize>() == 0 && matches!(rhs, Value::Cell(_)) =>
+                {
+                    Value::Cell(
+                        runmat_value::CellArray::new(Vec::new(), 0, 0)
+                            .map_err(|error| crate::interpreter::errors::mex("ShapeMismatch", &error))?,
+                    )
+                }
+                Value::Bool(flag) => Value::LogicalArray(
+                    runmat_value::LogicalArray::new(vec![u8::from(flag)], vec![1usize, 1usize])
+                        .map_err(|error| crate::interpreter::errors::mex("ShapeMismatch", &error))?,
+                ),
+                Value::Complex(re, im) => Value::ComplexTensor(
+                    runmat_runtime::indexing::value::complex_scalar_tensor(re, im)?,
+                ),
                 value @ (Value::Num(_) | Value::Int(_)) => Value::Tensor(
                     runmat_runtime::indexing::value::numeric_scalar_tensor_in_context(
                         Some(runtime),
@@ -321,6 +341,11 @@ pub(super) async fn dispatch(
                     })?;
                 }
                 Value::SparseTensor(sparse) => {
+                    let (sparse, rhs) = if delete {
+                        (sparse, rhs)
+                    } else {
+                        idx_write_slice::prepare_sparse_assignment(sparse, rhs)?
+                    };
                     let shape = sparse.shape();
                     let selectors = if delete {
                         runmat_runtime::indexing::selectors::build_slice_selectors_in_context(

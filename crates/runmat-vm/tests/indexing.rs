@@ -413,3 +413,95 @@ fn colon_assignment_grows_an_empty_matrix_from_the_rhs() {
         }
     }
 }
+
+#[test]
+fn complex_scalar_indexing_reads_assigns_and_deletes() {
+    let source = r#"z = 1 + 2i; a = z(1); b = z(:); c = z(end); d = z(1,1);
+s = real(a) + 10*imag(b) + 100*real(c) + 1000*imag(d);
+z(2) = 3; n = numel(z); w = real(z(2)) + imag(z(1));
+y = 1 + 2i; y(1) = []; m = numel(y);"#;
+    let bytecode = compile_source(source).expect("compile complex scalar indexing");
+    let vars = interpret(&bytecode).expect("complex scalar indexing executes");
+    let get = |name: &str| {
+        let slot = bytecode
+            .var_names
+            .iter()
+            .find_map(|(&slot, n)| (n == name).then_some(slot))
+            .unwrap_or_else(|| panic!("named {name} slot"));
+        match vars.get(slot) {
+            Some(Value::Num(v)) => *v,
+            other => panic!("{name} must be a real double scalar, got {other:?}"),
+        }
+    };
+    assert_eq!(get("s"), 1.0 + 20.0 + 100.0 + 2000.0);
+    assert_eq!(get("n"), 2.0);
+    assert_eq!(get("w"), 3.0 + 2.0);
+    assert_eq!(get("m"), 0.0);
+}
+
+#[test]
+fn logical_array_scalar_index_assignment_and_deletion() {
+    let source = r#"k = false(3,1); k(2) = true; a = double(sum(k)); b = double(k(2));
+m = true(1,3); m(2) = []; n = numel(m);"#;
+    let bytecode = compile_source(source).expect("compile logical scalar store");
+    let vars = interpret(&bytecode).expect("logical scalar store executes");
+    let get = |name: &str| {
+        let slot = bytecode
+            .var_names
+            .iter()
+            .find_map(|(&slot, n)| (n == name).then_some(slot))
+            .unwrap_or_else(|| panic!("named {name} slot"));
+        match vars.get(slot) {
+            Some(Value::Num(v)) => *v,
+            other => panic!("{name} must be a real double scalar, got {other:?}"),
+        }
+    };
+    assert_eq!(get("a"), 1.0);
+    assert_eq!(get("b"), 1.0);
+    assert_eq!(get("n"), 2.0);
+}
+
+#[test]
+fn logical_scalar_index_assignment_stays_logical() {
+    let source = r#"k = false(1,1); q = 2; k(q) = true; c = double(islogical(k)); n = numel(k);
+j = true; j(3) = false; d = double(islogical(j)); m = numel(j);"#;
+    let bytecode = compile_source(source).expect("compile logical scalar growth");
+    let vars = interpret(&bytecode).expect("logical scalar growth executes");
+    let get = |name: &str| {
+        let slot = bytecode
+            .var_names
+            .iter()
+            .find_map(|(&slot, n)| (n == name).then_some(slot))
+            .unwrap_or_else(|| panic!("named {name} slot"));
+        match vars.get(slot) {
+            Some(Value::Num(v)) => *v,
+            other => panic!("{name} must be a real double scalar, got {other:?}"),
+        }
+    };
+    assert_eq!(get("c"), 1.0);
+    assert_eq!(get("n"), 2.0);
+    assert_eq!(get("d"), 1.0);
+    assert_eq!(get("m"), 3.0);
+}
+
+#[test]
+fn matrix_literal_drops_empty_rows_of_any_size() {
+    let source = r#"s = 1; a = [s(2:end) - 1; 7]; n = numel(a); v = a(1);
+c = [[]; {1, 2, 3}]; m = numel(c);"#;
+    let bytecode = compile_source(source).expect("compile empty-row literal");
+    let vars = interpret(&bytecode).expect("empty-row literal executes");
+    let get = |name: &str| {
+        let slot = bytecode
+            .var_names
+            .iter()
+            .find_map(|(&slot, n)| (n == name).then_some(slot))
+            .unwrap_or_else(|| panic!("named {name} slot"));
+        match vars.get(slot) {
+            Some(Value::Num(v)) => *v,
+            other => panic!("{name} must be a real double scalar, got {other:?}"),
+        }
+    };
+    assert_eq!(get("n"), 1.0);
+    assert_eq!(get("v"), 7.0);
+    assert_eq!(get("m"), 3.0);
+}

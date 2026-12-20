@@ -248,6 +248,10 @@ async fn cat_builtin(
         return cat_categorical(dim_zero, inputs, &like, context.as_ref());
     }
 
+    if dim_zero == 0 && inputs.iter().any(crate::builtins::table::is_table_value) {
+        return vertcat_tables(context.as_ref(), inputs.view()).await;
+    }
+
     if !inputs.iter().any(|value| matches!(value, Value::Cell(_))) {
         if let Some(class) = managed::authored_object_class(inputs.view()) {
             if like.explicit {
@@ -279,6 +283,12 @@ async fn cat_builtin(
             determine_category(inputs.view(), &like)?;
         }
         return Ok(operand.clone());
+    }
+
+    if dim_zero <= 1 && inputs.iter().any(|value| matches!(value, Value::SparseTensor(_))) {
+        if let Some(result) = sparse_concatenate(dim_zero, inputs.iter()) {
+            return result.map_err(|message| cat_err(format!("cat: {message}")));
+        }
     }
 
     if inputs
@@ -1063,6 +1073,63 @@ fn cat_string_arrays(dim_zero: usize, values: BuiltinArguments) -> BuiltinResult
     Ok(Value::StringArray(array))
 }
 
+/// `[T1; T2]` stacks tables with the same variables, matched by name; `[]` operands are dropped.
+async fn vertcat_tables(
+    context: Option<&crate::context::RuntimeContext>,
+    inputs: crate::call::FunctionArgumentView<'_>,
+) -> BuiltinResult<Value> {
+    let mut tables = Vec::new();
+    for value in inputs.iter() {
+        match value {
+            Value::Object(object) if crate::builtins::table::is_table_value(value) => {
+                tables.push(object.clone())
+            }
+            Value::Tensor(empty) if empty.shape().iter().product::<usize>() == 0 => {}
+            other => {
+                return Err(cat_err(format!(
+                    "vertcat: cannot concatenate a table with {}",
+                    crate::value_text!(other)
+                )))
+            }
+        }
+    }
+    let first = tables.first().expect("at least one table operand").clone();
+    if tables.len() == 1 {
+        return Ok(Value::Object(first));
+    }
+    let names = crate::builtins::table::table_variable_names_from_object(&first)?;
+    let mut sources = Vec::with_capacity(tables.len());
+    for table in &tables {
+        let mut table_names = crate::builtins::table::table_variable_names_from_object(table)?;
+        let mut expected = names.clone();
+        table_names.sort();
+        expected.sort();
+        if table_names != expected {
+            return Err(cat_err(
+                "vertcat: tables must have the same variable names to be concatenated",
+            ));
+        }
+        sources.push(crate::builtins::table::table_variables(table)?);
+    }
+    let mut columns = Vec::with_capacity(names.len());
+    for name in &names {
+        let parts = sources
+            .iter()
+            .map(|variables| {
+                variables.fields.get(name).cloned().ok_or_else(|| {
+                    cat_err(format!("vertcat: missing table variable '{name}'"))
+                })
+            })
+            .collect::<BuiltinResult<Vec<Value>>>()?;
+        let stacked = match context {
+            Some(context) => crate::call_builtin_async_in_context(context, "vertcat", &parts).await?,
+            None => crate::call_builtin_async("vertcat", &parts).await?,
+        };
+        columns.push(stacked.value().clone());
+    }
+    crate::builtins::table::table_from_columns_like(context, &first, names, columns, None, None)
+}
+
 fn cat_cell_arrays(dim_zero: usize, values: BuiltinArguments) -> BuiltinResult<Value> {
     let mut shapes = Vec::with_capacity(values.len());
     let mut buffers = Vec::with_capacity(values.len());
@@ -1072,10 +1139,19 @@ fn cat_cell_arrays(dim_zero: usize, values: BuiltinArguments) -> BuiltinResult<V
                 let data = cell.to_column_major();
                 (cell.shape().to_vec(), data)
             }
+            // MATLAB drops empty non-cell operands such as [] when concatenating cells.
+            Value::Tensor(tensor) if tensor.shape().iter().product::<usize>() == 0 => continue,
+            Value::LogicalArray(array) if array.shape.iter().product::<usize>() == 0 => continue,
+            Value::CharArray(array) if array.rows * array.cols == 0 => continue,
             other => (vec![1, 1], vec![other]),
         };
         shapes.push(shape);
         buffers.push(data);
+    }
+    if shapes.is_empty() {
+        return CellArray::from_column_major(Vec::new(), vec![0, 0])
+            .map(Value::Cell)
+            .map_err(|error| cat_err(format!("cat: {error}")));
     }
     let data_refs: Vec<&[Value]> = buffers.iter().map(Vec::as_slice).collect();
     let (data, shape) = concat_column_major(dim_zero, &shapes, &data_refs, "cat")?;
@@ -2640,4 +2716,112 @@ pub(crate) mod tests {
             Some(&IntegerStorage::U64(vec![9_007_199_254_740_993, u64::MAX,]))
         );
     }
+}
+
+
+type SparseTriplets = (usize, usize, Vec<(usize, usize, f64, f64)>, bool);
+
+/// Row/column/value triplets of one numeric operand, or None when the operand
+/// kind is outside the sparse concatenation path.
+fn sparse_operand_triplets(value: &Value) -> Option<Result<SparseTriplets, String>> {
+    let dense = |rows: usize, cols: usize, values: Vec<(f64, f64)>, complex: bool| {
+        let mut out = Vec::new();
+        for (index, (re, im)) in values.into_iter().enumerate() {
+            if re != 0.0 || im != 0.0 {
+                out.push((index % rows.max(1), index / rows.max(1), re, im));
+            }
+        }
+        Ok((rows, cols, out, complex))
+    };
+    match value {
+        Value::SparseTensor(sparse) => {
+            let values: Vec<(f64, f64)> = if sparse.is_complex() {
+                match sparse.materialize_complex_f64() {
+                    Ok(values) => values,
+                    Err(error) => return Some(Err(error)),
+                }
+            } else if sparse.is_logical() {
+                vec![(1.0, 0.0); sparse.nnz()]
+            } else {
+                match sparse.materialize_real_f64() {
+                    Ok(values) => values.into_iter().map(|re| (re, 0.0)).collect(),
+                    Err(error) => return Some(Err(error)),
+                }
+            };
+            let col_ptrs: &[usize] = &sparse.col_ptrs;
+            let row_indices: &[usize] = &sparse.row_indices;
+            let mut out = Vec::with_capacity(values.len());
+            for col in 0..sparse.cols {
+                for k in col_ptrs[col]..col_ptrs[col + 1] {
+                    let (re, im) = values[k];
+                    out.push((row_indices[k], col, re, im));
+                }
+            }
+            Some(Ok((sparse.rows, sparse.cols, out, sparse.is_complex())))
+        }
+        Value::Tensor(tensor) if tensor.shape().len() <= 2 => {
+            let values = tensor.materialize_f64().into_iter().map(|re| (re, 0.0)).collect();
+            Some(dense(tensor.rows(), tensor.cols(), values, false))
+        }
+        Value::ComplexTensor(tensor) if tensor.shape().len() <= 2 => {
+            Some(dense(tensor.rows(), tensor.cols(), tensor.materialize_f64(), true))
+        }
+        Value::Num(re) => Some(dense(1, 1, vec![(*re, 0.0)], false)),
+        Value::Complex(re, im) => Some(dense(1, 1, vec![(*re, *im)], true)),
+        Value::Bool(flag) => Some(dense(1, 1, vec![(f64::from(u8::from(*flag)), 0.0)], false)),
+        _ => None,
+    }
+}
+
+/// Horizontal (dim_zero == 1) or vertical (dim_zero == 0) concatenation with at
+/// least one sparse operand; the result is sparse, as in MATLAB.
+fn sparse_concatenate<'a>(
+    dim_zero: usize,
+    inputs: impl Iterator<Item = &'a Value>,
+) -> Option<Result<Value, String>> {
+    let mut parts = Vec::new();
+    for value in inputs {
+        match sparse_operand_triplets(value)? {
+            Ok(part) => parts.push(part),
+            Err(error) => return Some(Err(error)),
+        }
+    }
+    parts.retain(|(rows, cols, _, _)| !(*rows == 0 && *cols == 0));
+    let complex = parts.iter().any(|part| part.3);
+    let (mut rows, mut cols) = (0usize, 0usize);
+    let mut triplets = Vec::new();
+    for (index, (r, c, values, _)) in parts.into_iter().enumerate() {
+        if dim_zero == 0 {
+            if index > 0 && c != cols {
+                return Some(Err("dimensions of arrays being concatenated are not consistent".into()));
+            }
+            cols = c;
+            triplets.extend(values.into_iter().map(|(i, j, re, im)| (i + rows, j, re, im)));
+            rows += r;
+        } else {
+            if index > 0 && r != rows {
+                return Some(Err("dimensions of arrays being concatenated are not consistent".into()));
+            }
+            rows = r;
+            triplets.extend(values.into_iter().map(|(i, j, re, im)| (i, j + cols, re, im)));
+            cols += c;
+        }
+    }
+    triplets.sort_unstable_by_key(|&(i, j, _, _)| (j, i));
+    let mut col_ptrs = vec![0usize; cols + 1];
+    for &(_, j, _, _) in &triplets {
+        col_ptrs[j + 1] += 1;
+    }
+    for j in 0..cols {
+        col_ptrs[j + 1] += col_ptrs[j];
+    }
+    let row_indices: Vec<usize> = triplets.iter().map(|t| t.0).collect();
+    let result = if complex {
+        let values = triplets.iter().map(|t| (t.2, t.3)).collect();
+        runmat_value::SparseTensor::new_complex(rows, cols, col_ptrs, row_indices, values)
+    } else {
+        let values = triplets.iter().map(|t| t.2).collect();
+        runmat_value::SparseTensor::new(rows, cols, col_ptrs, row_indices, values)
+    };
+    Some(result.map(Value::SparseTensor))
 }

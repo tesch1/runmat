@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use super::ExecutableComponentRevisions;
 use crate::{ContractError, Digest};
 
-pub const EXECUTABLE_COMPONENT_MAX_BYTES: u64 = 64 * 1024 * 1024;
+pub const EXECUTABLE_COMPONENT_MAX_BYTES: u64 = 1024 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

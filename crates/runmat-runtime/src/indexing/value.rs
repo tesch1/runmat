@@ -1,6 +1,6 @@
 //! Shared runtime dispatch over already-validated indexing plans.
 
-use runmat_value::{Tensor, Value};
+use runmat_value::{ComplexTensor, Tensor, Value};
 
 use super::plan::IndexPlan;
 use crate::runtime_error::semantic_error;
@@ -44,6 +44,7 @@ pub fn shape_borrowed(
         | Value::HandleObject(_)
         | Value::Num(_)
         | Value::Int(_)
+        | Value::Complex(..)
         | Value::Bool(_)
         | Value::String(_) => Some(crate::builtins::common::shape::stored_dimensions_borrowed(
             value,
@@ -60,6 +61,11 @@ pub fn numeric_scalar_tensor(value: Value) -> Result<Tensor, RuntimeError> {
         Value::Int(value) => integer_scalar_tensor(value),
         _ => Err(invalid_base()),
     }
+}
+
+/// Canonical 1-by-1 storage for a complex scalar used as an indexing base.
+pub fn complex_scalar_tensor(re: f64, im: f64) -> Result<ComplexTensor, RuntimeError> {
+    ComplexTensor::new(vec![(re, im)], vec![1usize, 1usize]).map_err(shape_error)
 }
 
 pub fn numeric_scalar_tensor_in_context(
@@ -93,6 +99,7 @@ pub fn read_with_plan_in_context(
         }
         Value::ComplexTensor(value) => {
             super::read_slice::read_complex_slice_from_plan_in_context(context, &value, plan)
+                .and_then(narrow_zero_imaginary)
         }
         Value::SparseTensor(value) => {
             super::read_slice::read_sparse_slice_from_plan_in_context(context, &value, plan)
@@ -114,6 +121,11 @@ pub fn read_with_plan_in_context(
         value @ (Value::Num(_) | Value::Int(_)) => read_with_plan_in_context(
             context,
             Value::Tensor(numeric_scalar_tensor_in_context(context, value)?),
+            plan,
+        ),
+        Value::Complex(re, im) => read_with_plan_in_context(
+            context,
+            Value::ComplexTensor(complex_scalar_tensor(re, im)?),
             plan,
         ),
         Value::Bool(value) => logical::read(context, &[u8::from(value)], plan),
@@ -166,6 +178,11 @@ pub async fn assign_with_plan_in_context(
             let value = numeric_scalar_tensor_in_context(context, value)?;
             super::write_slice::assign_tensor_with_plan_in_context(context, value, plan, &rhs).await
         }
+        Value::Complex(re, im) => {
+            let value = complex_scalar_tensor(re, im)?;
+            super::write_slice::assign_complex_with_plan_in_context(context, value, plan, &rhs)
+                .await
+        }
         Value::Bool(value) => logical::assign_bool(context, value, plan, &rhs),
         Value::String(value) => text::assign_scalar(context, value, plan, &rhs),
         _ => Err(invalid_base()),
@@ -187,6 +204,9 @@ pub async fn mutate_with_plan(
     match value {
         value @ (Value::Num(_) | Value::Int(_)) => {
             super::write_slice::delete_tensor_with_plan(numeric_scalar_tensor(value)?, plan, &rhs)
+        }
+        Value::Complex(re, im) => {
+            super::write_slice::delete_complex_with_plan(complex_scalar_tensor(re, im)?, plan, &rhs)
         }
         Value::Tensor(value) => super::write_slice::delete_tensor_with_plan(value, plan, &rhs),
         Value::ComplexTensor(value) => {
@@ -226,4 +246,24 @@ fn invalid_base() -> RuntimeError {
         "InvalidObjectSubscriptBase",
         "value does not support this subscript",
     )
+}
+
+/// MATLAB returns a real array when every selected element has a zero imaginary part.
+pub fn narrow_zero_imaginary(value: Value) -> Result<Value, RuntimeError> {
+    match value {
+        Value::Complex(re, im) if im == 0.0 => Ok(Value::Num(re)),
+        Value::ComplexTensor(tensor) => {
+            let Some(data) = tensor.as_f64_slice() else {
+                return Ok(Value::ComplexTensor(tensor));
+            };
+            if !data.iter().all(|element| element.1 == 0.0) {
+                return Ok(Value::ComplexTensor(tensor));
+            }
+            let real = data.iter().map(|element| element.0).collect::<Vec<_>>();
+            Ok(Tensor::new(real, tensor.shape().to_vec())
+                .map(Value::Tensor)
+                .unwrap_or(Value::ComplexTensor(tensor)))
+        }
+        other => Ok(other),
+    }
 }

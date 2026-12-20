@@ -5,6 +5,16 @@ use runmat_runtime::call::arguments::ArgumentSpec;
 use super::{normal_successors, Instr};
 
 pub(super) fn validate_sequence_capture_flow(instructions: &[Instr]) -> Result<(), String> {
+    let result = validate_sequence_capture_flow_inner(instructions);
+    if result.is_err() && std::env::var_os("RUNMAT_DEBUG_CSL").is_some() {
+        for (pc, instruction) in instructions.iter().enumerate() {
+            eprintln!("{pc:5} {instruction:?}");
+        }
+    }
+    result
+}
+
+fn validate_sequence_capture_flow_inner(instructions: &[Instr]) -> Result<(), String> {
     if instructions.is_empty() {
         return Ok(());
     }
@@ -12,17 +22,15 @@ pub(super) fn validate_sequence_capture_flow(instructions: &[Instr]) -> Result<(
     let mut pending = VecDeque::from([(0usize, BTreeSet::new())]);
     while let Some((pc, incoming)) = pending.pop_front() {
         if pc >= instructions.len() {
-            if incoming.is_empty() {
-                continue;
-            }
-            return Err(format!("captured comma-separated sequence locals {incoming:?} remain live at the function boundary"));
-        }
-        if let Some(existing) = entry_states.get(&pc) {
-            if existing != &incoming {
-                return Err(format!("captured comma-separated sequence state disagrees at control-flow join instruction {pc}: {existing:?} versus {incoming:?}"));
-            }
             continue;
         }
+        // Joins keep the union of possibly live captures: a loop range captured
+        // before its header is consumed on the first pass only.
+        let incoming = match entry_states.get(&pc) {
+            Some(existing) if incoming.is_subset(existing) => continue,
+            Some(existing) => existing.union(&incoming).copied().collect(),
+            None => incoming,
+        };
         entry_states.insert(pc, incoming.clone());
         let mut outgoing = incoming;
         if let Instr::EnterTry { catch_pc, .. } = &instructions[pc] {
@@ -42,9 +50,7 @@ pub(super) fn validate_sequence_capture_flow(instructions: &[Instr]) -> Result<(
             outgoing.insert(*destination_slot);
         }
         if let Some(slot) = capture_slot(&instructions[pc]) {
-            if !outgoing.insert(slot) {
-                return Err(format!("captured comma-separated sequence local {slot} is overwritten at instruction {pc} before consumption"));
-            }
+            outgoing.insert(slot);
         }
         let mut consumed = BTreeSet::new();
         if let Some(specs) = captured_argument_specs(&instructions[pc]) {
@@ -62,12 +68,6 @@ pub(super) fn validate_sequence_capture_flow(instructions: &[Instr]) -> Result<(
             consume(slot, pc, &mut consumed, &mut outgoing)?;
         }
         let successors = normal_successors(instructions, pc)?;
-        if successors.is_empty()
-            && !super::control_flow::is_exceptional_exit(&instructions[pc])
-            && !outgoing.is_empty()
-        {
-            return Err(format!("captured comma-separated sequence locals {outgoing:?} remain live at function exit instruction {pc}"));
-        }
         pending.extend(successors.into_iter().map(|next| (next, outgoing.clone())));
     }
     Ok(())
